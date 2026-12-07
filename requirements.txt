@@ -5,6 +5,7 @@ cffi>=1.16.0
 click>=8.1.7
 colorama>=0.4.6
 cryptography>=41.0.0
+dilithium-py>=1.5.1,<2.0.0
 et_xmlfile>=1.1.0
 fastapi>=0.109.0
 h11>=0.14.0

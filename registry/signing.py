@@ -19,10 +19,11 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+from dilithium_py.ml_dsa import ML_DSA_65
 
 from registry.schema_validator import (
     ATTESTATION_PREDICATE_TYPE,
-     DEFAULT_HANDLING_BY_TIER,
+    DEFAULT_HANDLING_BY_TIER,
     DSSE_PAYLOAD_TYPE,
     INTOTO_STATEMENT_TYPE,
     SNAPSHOT_PREDICATE_TYPE,
@@ -33,9 +34,29 @@ from registry.schema_validator import (
     validate_intoto_statement,
 )
 
+ALG_ED25519 = "Ed25519"
+ALG_ML_DSA_65 = "ML-DSA-65"
+SIGNING_PROFILE_DUAL = "dual:ed25519+ml-dsa-65"
+
+SIGNATURE_BASIS_DUAL_VERIFIED = "dual-verified"
+SIGNATURE_BASIS_SINGLE_VERIFIED = "single-verified"
+SIGNATURE_BASIS_DUAL_REQUIRED = "dual-required"
+SIGNATURE_BASIS_DUAL_MISSING_MLDSA = "dual-missing-mldsa"
+SIGNATURE_BASIS_DUAL_MISSING_ED25519 = "dual-missing-ed25519"
+SIGNATURE_BASIS_DUAL_INVALID_MLDSA = "dual-invalid-mldsa"
+SIGNATURE_BASIS_DUAL_INVALID_ED25519 = "dual-invalid-ed25519"
+SIGNATURE_BASIS_SINGLE_INVALID = "single-invalid"
+SIGNATURE_BASIS_UNSUPPORTED_PROFILE = "unsupported-signing-profile"
+
+WORM_GENESIS_HASH = "0" * 64
+
 
 class SignatureVerificationError(ValueError):
     """Raised when DSSE signature or content integrity verification fails."""
+
+    def __init__(self, message: str, signature_basis: str = SIGNATURE_BASIS_SINGLE_INVALID) -> None:
+        super().__init__(message)
+        self.signature_basis = signature_basis
 
 
 def compute_bytes_sha256(data: bytes) -> str:
@@ -232,6 +253,9 @@ class VerificationResult:
     predicate_type: str
     subject_name: str
     subject_sha256: str
+    signature_basis: str = SIGNATURE_BASIS_SINGLE_VERIFIED
+    mldsa_keyid: str | None = None
+    signing_profile: str = ""
 
 
 class BaseKMSSigner(ABC):
@@ -731,7 +755,7 @@ class Keyring:
             self.private_key_dir is not None and self.private_key_dir.resolve() != self.public_key_dir.resolve()
         )
         if is_split_or_verifier and self.public_key_dir.exists():
-            leaked_priv = list(self.public_key_dir.glob("*.priv.pem"))
+            leaked_priv = list(self.public_key_dir.glob("*.priv.pem")) + list(self.public_key_dir.glob("*.mldsa65.priv"))
             if leaked_priv:
                 raise SignatureVerificationError(
                     f"Cryptographic privilege separation violation: private key file(s) {[p.name for p in leaked_priv]} "
@@ -791,6 +815,15 @@ class Keyring:
         priv_path.write_text(priv_pem, encoding="utf-8")
         pub_path.write_text(pub_pem, encoding="utf-8")
 
+        # Generate companion FIPS 204 ML-DSA-65 keypair for post-quantum dual-signing
+        pq_pub_raw, pq_priv_raw = ML_DSA_65.keygen()
+        pq_keyid = "mldsa65-" + hashlib.sha256(pq_pub_raw).hexdigest()[:16]
+        pq_priv_path = self.private_key_dir / f"{pq_keyid}.mldsa65.priv"
+        pq_priv_path.write_text(base64.b64encode(pq_priv_raw).decode("ascii"), encoding="ascii")
+        if os.name == "posix":
+            os.chmod(pq_priv_path, 0o600)
+        pq_pub_b64 = base64.b64encode(pq_pub_raw).decode("ascii")
+
         data = self._load_data()
         data.setdefault("active_keys_by_purpose", {})
         if activate and data.get("active_keyid"):
@@ -812,6 +845,10 @@ class Keyring:
             "revoked_at": None,
             "public_key_pem": pub_pem,
             "private_key_file": priv_path.name,
+            "mldsa_keyid": pq_keyid,
+            "mldsa_algorithm": ALG_ML_DSA_65,
+            "mldsa_public_key_b64": pq_pub_b64,
+            "mldsa_private_key_file": pq_priv_path.name,
         }
         data["keys"][keyid] = entry
         if activate:
@@ -1038,6 +1075,45 @@ class Keyring:
         public_key = serialization.load_pem_public_key(pub_pem_str.encode("utf-8"))
         return meta, public_key
 
+    def load_mldsa_private_key(self, paired_keyid: str) -> tuple[str, bytes] | None:
+        """Load the paired FIPS 204 ML-DSA-65 private key for a local key entry, if present."""
+        if self.verification_only or self.private_key_dir is None:
+            return None
+        data = self._load_data()
+        meta = data.get("keys", {}).get(paired_keyid)
+        if not meta or meta.get("is_kms"):
+            return None
+        pq_keyid = meta.get("mldsa_keyid")
+        pq_file = meta.get("mldsa_private_key_file")
+        if not pq_keyid or not pq_file:
+            return None
+        pq_path = self.private_key_dir / pq_file
+        if not pq_path.exists():
+            return None
+        pq_priv_raw = base64.b64decode(pq_path.read_text(encoding="ascii").strip())
+        return pq_keyid, pq_priv_raw
+
+    def load_mldsa_public_key(self, mldsa_keyid: str) -> tuple[dict[str, Any], bytes]:
+        """Resolve an ML-DSA-65 key ID to its parent key metadata and raw 1952-byte public key."""
+        if self.verification_only:
+            self.assert_no_private_keys_exposed()
+        data = self._load_data()
+        for meta in data.get("keys", {}).values():
+            if meta.get("mldsa_keyid") == mldsa_keyid and meta.get("mldsa_public_key_b64"):
+                return meta, base64.b64decode(meta["mldsa_public_key_b64"])
+        raise SignatureVerificationError(
+            f"ML-DSA-65 key ID '{mldsa_keyid}' is not present in the local operator keyring.",
+            signature_basis=SIGNATURE_BASIS_DUAL_INVALID_MLDSA,
+        )
+
+    def sign_mldsa_bytes(self, data: bytes, paired_keyid: str) -> tuple[str, bytes] | None:
+        loaded = self.load_mldsa_private_key(paired_keyid)
+        if loaded is None:
+            return None
+        pq_keyid, pq_priv_raw = loaded
+        sig_bytes = ML_DSA_65.sign(pq_priv_raw, data, ctx=b"")
+        return pq_keyid, sig_bytes
+
     def verify_dsse(
         self,
         envelope: dict[str, Any],
@@ -1046,6 +1122,7 @@ class Keyring:
         check_expiry: bool = True,
         now: datetime | None = None,
         expected_purpose: str | None = None,
+        require_dual: bool = False,
     ) -> VerificationResult:
         """Verify a DSSE envelope using only the public verification keyring."""
         self.assert_no_private_keys_exposed()
@@ -1057,6 +1134,7 @@ class Keyring:
             check_expiry=check_expiry,
             now=now,
             expected_purpose=expected_purpose,
+            require_dual=require_dual,
         )
 
 
@@ -1065,18 +1143,68 @@ def sign_statement(
     keyring: Keyring,
     keyid: str | None = None,
     purpose: str | None = None,
+    dual_sign: bool = True,
 ) -> dict[str, Any]:
-    """Validate an in-toto Statement and wrap it in a signed DSSE v1 envelope with Sigstore local bundle metadata."""
-    predicate_type = statement.get("predicateType", ATTESTATION_PREDICATE_TYPE)
-    validate_intoto_statement(statement, expected_predicate_type=predicate_type)
+    """Validate an in-toto Statement and wrap it in a signed DSSE v1 envelope with Sigstore local bundle metadata.
 
-    canonical_payload = json.dumps(statement, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    When dual_sign=True and the active signing key has a paired FIPS 204 ML-DSA-65 keypair,
+    stamps signing_profile='dual:ed25519+ml-dsa-65' inside the signed predicate and attaches
+    both Ed25519/ECDSA and ML-DSA-65 (ctx=b'') signatures.
+    """
+    predicate_type = statement.get("predicateType", ATTESTATION_PREDICATE_TYPE)
+    inferred_purpose = purpose or ("snapshot" if predicate_type == SNAPSHOT_PREDICATE_TYPE else "attestation")
+
+    # Resolve active key first so we know whether a paired ML-DSA-65 key is available
+    target_meta: dict[str, Any] | None = None
+    if dual_sign and not keyring.verification_only:
+        try:
+            if keyid:
+                target_meta = keyring.get_key_metadata(keyid)
+            else:
+                target_meta = keyring.ensure_active_key(purpose=inferred_purpose)
+        except Exception:
+            target_meta = None
+
+    has_mldsa = bool(
+        dual_sign
+        and target_meta is not None
+        and not target_meta.get("is_kms")
+        and keyring.load_mldsa_private_key(target_meta["keyid"]) is not None
+    )
+
+    stmt_to_sign = dict(statement)
+    if has_mldsa and isinstance(stmt_to_sign.get("predicate"), dict):
+        pred_copy = dict(stmt_to_sign["predicate"])
+        pred_copy["signing_profile"] = SIGNING_PROFILE_DUAL
+        stmt_to_sign["predicate"] = pred_copy
+
+    validate_intoto_statement(stmt_to_sign, expected_predicate_type=predicate_type)
+
+    canonical_payload = json.dumps(stmt_to_sign, separators=(",", ":"), sort_keys=True).encode("utf-8")
     payload_b64 = base64.b64encode(canonical_payload).decode("ascii")
     pae_bytes = dsse_pae(DSSE_PAYLOAD_TYPE, canonical_payload)
 
-    inferred_purpose = purpose or ("snapshot" if predicate_type == SNAPSHOT_PREDICATE_TYPE else "attestation")
     signing_keyid, algorithm, sig_bytes = keyring.sign_bytes(pae_bytes, keyid=keyid, purpose=inferred_purpose)
     sig_b64 = base64.b64encode(sig_bytes).decode("ascii")
+
+    signatures: list[dict[str, Any]] = [
+        {
+            "keyid": signing_keyid,
+            "alg": algorithm,
+            "sig": sig_b64,
+        }
+    ]
+    if has_mldsa:
+        pq_signed = keyring.sign_mldsa_bytes(pae_bytes, signing_keyid)
+        if pq_signed is not None:
+            pq_keyid, pq_sig_bytes = pq_signed
+            signatures.append(
+                {
+                    "keyid": pq_keyid,
+                    "alg": ALG_ML_DSA_65,
+                    "sig": base64.b64encode(pq_sig_bytes).decode("ascii"),
+                }
+            )
 
     pub_verification_mat: dict[str, Any] = {
         "hint": signing_keyid,
@@ -1089,12 +1217,7 @@ def sign_statement(
     envelope = {
         "payloadType": DSSE_PAYLOAD_TYPE,
         "payload": payload_b64,
-        "signatures": [
-            {
-                "keyid": signing_keyid,
-                "sig": sig_b64,
-            }
-        ],
+        "signatures": signatures,
         "sigstoreBundle": {
             "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
             "verificationMaterial": {
@@ -1114,97 +1237,160 @@ def verify_dsse_envelope(
     check_expiry: bool = True,
     now: datetime | None = None,
     expected_purpose: str | None = None,
+    require_dual: bool = False,
 ) -> VerificationResult:
-    """Verify DSSE envelope signature, key purpose, key validity window, in-toto statement schema, and optional content hash."""
+    """Verify DSSE envelope signature(s), signing_profile, key purpose, validity window, schema, and content hash."""
     try:
         validate_dsse_envelope_structure(envelope)
     except Exception as exc:
-        raise SignatureVerificationError(f"Malformed DSSE envelope: {exc}") from exc
+        raise SignatureVerificationError(f"Malformed DSSE envelope: {exc}", SIGNATURE_BASIS_SINGLE_INVALID) from exc
 
     try:
         payload_bytes = base64.b64decode(envelope["payload"], validate=True)
         statement = json.loads(payload_bytes.decode("utf-8"))
     except Exception as exc:
-        raise SignatureVerificationError(f"Failed to decode DSSE payload: {exc}") from exc
+        raise SignatureVerificationError(f"Failed to decode DSSE payload: {exc}", SIGNATURE_BASIS_SINGLE_INVALID) from exc
 
     actual_predicate_type = statement.get("predicateType")
     target_predicate_type = expected_predicate_type or actual_predicate_type
     if target_predicate_type not in (ATTESTATION_PREDICATE_TYPE, SNAPSHOT_PREDICATE_TYPE):
-        raise SignatureVerificationError(f"Unsupported predicateType: {target_predicate_type}")
+        raise SignatureVerificationError(f"Unsupported predicateType: {target_predicate_type}", SIGNATURE_BASIS_SINGLE_INVALID)
 
     try:
         validate_intoto_statement(statement, expected_predicate_type=target_predicate_type)
     except Exception as exc:
-        raise SignatureVerificationError(f"Statement validation failed: {exc}") from exc
+        raise SignatureVerificationError(f"Statement validation failed: {exc}", SIGNATURE_BASIS_SINGLE_INVALID) from exc
 
+    predicate = statement["predicate"]
+    signing_profile = str(statement.get("signing_profile") or predicate.get("signing_profile") or "")
     pae_bytes = dsse_pae(envelope["payloadType"], payload_bytes)
-    sig_entry = envelope["signatures"][0]
-    keyid = sig_entry["keyid"]
-    try:
-        sig_bytes = base64.b64decode(sig_entry["sig"], validate=True)
-    except Exception as exc:
-        raise SignatureVerificationError("Invalid base64 signature encoding.") from exc
+    sigs = envelope["signatures"]
 
-    meta, public_key = keyring.load_public_key(keyid)
-    if meta["status"] == "revoked":
-        raise SignatureVerificationError(f"Signing key '{keyid}' has been revoked.")
+    def _sig_alg(entry: dict[str, Any]) -> str:
+        if entry.get("alg"):
+            return str(entry["alg"])
+        if str(entry.get("keyid", "")).startswith("mldsa65-"):
+            return ALG_ML_DSA_65
+        return ALG_ED25519
 
     required_purpose = expected_purpose or (
         "snapshot" if target_predicate_type == SNAPSHOT_PREDICATE_TYPE else "attestation"
     )
-    allowed_purposes = meta.get("key_purpose") or ["attestation", "snapshot"]
-    if required_purpose not in allowed_purposes:
-        raise SignatureVerificationError(
-            f"KEY_PURPOSE_MISMATCH: Signing key '{keyid}' has purpose {allowed_purposes}, "
-            f"which is not authorized for '{required_purpose}' verification."
-        )
-
-    algorithm = meta["algorithm"]
-    try:
-        if algorithm == "Ed25519":
-            public_key.verify(sig_bytes, pae_bytes)
-        elif algorithm == "ECDSA_P256_SHA256":
-            public_key.verify(sig_bytes, pae_bytes, ec.ECDSA(hashes.SHA256()))
-        else:
-            raise SignatureVerificationError(f"Unsupported algorithm: {algorithm}")
-    except InvalidSignature as exc:
-        raise SignatureVerificationError("Cryptographic DSSE signature verification failed (payload or signature tampered).") from exc
-
-    # Verify rotated key validity window if the key was rotated
-    predicate = statement["predicate"]
     issued_at_str = (
         predicate.get("lifecycle", {}).get("issued_at")
         if target_predicate_type == ATTESTATION_PREDICATE_TYPE
         else predicate.get("issued_at")
     )
-    if meta["status"] == "rotated" and meta.get("rotated_at") and issued_at_str:
-        issued_at = parse_iso8601(issued_at_str)
-        rotated_at = parse_iso8601(meta["rotated_at"])
-        # Allow 5 seconds clock tolerance for rotation boundary
-        if issued_at > rotated_at + timedelta(seconds=5):
+
+    def _check_meta_window_and_purpose(meta: dict[str, Any], kid: str, fail_basis: str) -> None:
+        if meta["status"] == "revoked":
+            raise SignatureVerificationError(f"Signing key '{kid}' has been revoked.", fail_basis)
+        allowed_purposes = meta.get("key_purpose") or ["attestation", "snapshot"]
+        if required_purpose not in allowed_purposes:
             raise SignatureVerificationError(
-                f"Record claims issued_at ({issued_at_str}) after key '{keyid}' was rotated ({meta['rotated_at']})."
+                f"KEY_PURPOSE_MISMATCH: Signing key '{kid}' has purpose {allowed_purposes}, "
+                f"which is not authorized for '{required_purpose}' verification.",
+                fail_basis,
             )
+        if meta["status"] == "rotated" and meta.get("rotated_at") and issued_at_str:
+            issued_at = parse_iso8601(issued_at_str)
+            rotated_at = parse_iso8601(meta["rotated_at"])
+            if issued_at > rotated_at + timedelta(seconds=5):
+                raise SignatureVerificationError(
+                    f"Record claims issued_at ({issued_at_str}) after key '{kid}' was rotated ({meta['rotated_at']}).",
+                    fail_basis,
+                )
+
+    def _verify_classical(sig_entry: dict[str, Any], fail_basis: str) -> tuple[str, str]:
+        kid = sig_entry["keyid"]
+        try:
+            sig_bytes = base64.b64decode(sig_entry["sig"], validate=True)
+        except Exception as exc:
+            raise SignatureVerificationError("Invalid base64 signature encoding.", fail_basis) from exc
+        meta, public_key = keyring.load_public_key(kid)
+        _check_meta_window_and_purpose(meta, kid, fail_basis)
+        alg = meta["algorithm"]
+        try:
+            if alg == "Ed25519":
+                public_key.verify(sig_bytes, pae_bytes)
+            elif alg == "ECDSA_P256_SHA256":
+                public_key.verify(sig_bytes, pae_bytes, ec.ECDSA(hashes.SHA256()))
+            else:
+                raise SignatureVerificationError(f"Unsupported algorithm: {alg}", fail_basis)
+        except InvalidSignature as exc:
+            raise SignatureVerificationError(
+                "Cryptographic DSSE signature verification failed (payload or signature tampered).",
+                fail_basis,
+            ) from exc
+        return kid, alg
+
+    mldsa_keyid_verified: str | None = None
+    if not signing_profile:
+        classical_sigs = [s for s in sigs if _sig_alg(s) != ALG_ML_DSA_65]
+        if not classical_sigs:
+            raise SignatureVerificationError("Missing classical signature on legacy envelope.", SIGNATURE_BASIS_SINGLE_INVALID)
+        keyid, algorithm = _verify_classical(classical_sigs[0], SIGNATURE_BASIS_SINGLE_INVALID)
+        if require_dual:
+            raise SignatureVerificationError(
+                "REQUIRE_DUAL_POLICY: Policy requires dual-signed (Ed25519 + ML-DSA-65) record; legacy single-signed record rejected.",
+                SIGNATURE_BASIS_DUAL_REQUIRED,
+            )
+        signature_basis = SIGNATURE_BASIS_SINGLE_VERIFIED
+    elif signing_profile == SIGNING_PROFILE_DUAL:
+        classical_sigs = [s for s in sigs if _sig_alg(s) != ALG_ML_DSA_65]
+        pq_sigs = [s for s in sigs if _sig_alg(s) == ALG_ML_DSA_65]
+        if not classical_sigs:
+            raise SignatureVerificationError(
+                "Artifact claims dual:ed25519+ml-dsa-65 but is missing Ed25519 signature.",
+                SIGNATURE_BASIS_DUAL_MISSING_ED25519,
+            )
+        if not pq_sigs:
+            raise SignatureVerificationError(
+                "Artifact claims dual:ed25519+ml-dsa-65 but is missing ML-DSA-65 signature.",
+                SIGNATURE_BASIS_DUAL_MISSING_MLDSA,
+            )
+        keyid, algorithm = _verify_classical(classical_sigs[0], SIGNATURE_BASIS_DUAL_INVALID_ED25519)
+        pq_entry = pq_sigs[0]
+        pq_kid = pq_entry["keyid"]
+        try:
+            pq_sig_bytes = base64.b64decode(pq_entry["sig"], validate=True)
+        except Exception as exc:
+            raise SignatureVerificationError("Invalid base64 ML-DSA-65 signature.", SIGNATURE_BASIS_DUAL_INVALID_MLDSA) from exc
+        pq_meta, pq_pub_raw = keyring.load_mldsa_public_key(pq_kid)
+        _check_meta_window_and_purpose(pq_meta, pq_kid, SIGNATURE_BASIS_DUAL_INVALID_MLDSA)
+        if not ML_DSA_65.verify(pq_pub_raw, pae_bytes, pq_sig_bytes, ctx=b""):
+            raise SignatureVerificationError(
+                "ML-DSA-65 (FIPS 204) signature verification failed (payload or signature tampered).",
+                SIGNATURE_BASIS_DUAL_INVALID_MLDSA,
+            )
+        mldsa_keyid_verified = pq_kid
+        signature_basis = SIGNATURE_BASIS_DUAL_VERIFIED
+    else:
+        raise SignatureVerificationError(
+            f"Unsupported signing_profile '{signing_profile}'.",
+            SIGNATURE_BASIS_UNSUPPORTED_PROFILE,
+        )
 
     current_time = now or datetime.now(timezone.utc)
     if check_expiry:
         if target_predicate_type == ATTESTATION_PREDICATE_TYPE:
             lifecycle = predicate["lifecycle"]
             if lifecycle.get("status") == "revoked":
-                raise SignatureVerificationError("Attestation record is revoked.")
+                raise SignatureVerificationError("Attestation record is revoked.", signature_basis)
             expires_at = parse_iso8601(lifecycle["expires_at"])
             if current_time >= expires_at:
-                raise SignatureVerificationError(f"Attestation record expired at {lifecycle['expires_at']}.")
+                raise SignatureVerificationError(f"Attestation record expired at {lifecycle['expires_at']}.", signature_basis)
         elif target_predicate_type == SNAPSHOT_PREDICATE_TYPE:
             expires_at = parse_iso8601(predicate["expires_at"])
             if current_time >= expires_at:
-                raise SignatureVerificationError(f"Snapshot expired at {predicate['expires_at']}.")
+                raise SignatureVerificationError(f"Snapshot expired at {predicate['expires_at']}.", signature_basis)
 
     subject = statement["subject"][0]
     subject_sha256 = subject["digest"]["sha256"]
     if expected_content_sha256 is not None and expected_content_sha256.lower() != subject_sha256:
         raise SignatureVerificationError(
-            f"Content SHA-256 mismatch: object has '{expected_content_sha256.lower()}', attested record has '{subject_sha256}'."
+            f"Content SHA-256 mismatch: object has '{expected_content_sha256.lower()}', attested record has '{subject_sha256}'.",
+            signature_basis,
         )
 
     return VerificationResult(
@@ -1215,7 +1401,112 @@ def verify_dsse_envelope(
         predicate_type=target_predicate_type,
         subject_name=subject["name"],
         subject_sha256=subject_sha256,
+        signature_basis=signature_basis,
+        mldsa_keyid=mldsa_keyid_verified,
+        signing_profile=signing_profile,
     )
+
+
+def compute_worm_audit_hash(seq: int, timestamp: str, event_type: str, prev_hash: str, payload: dict[str, Any]) -> str:
+    canon = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    preimage = f"{seq}|{timestamp}|{event_type}|{prev_hash}|".encode("utf-8") + canon
+    return hashlib.sha256(preimage).hexdigest()
+
+
+def append_worm_audit_entry(
+    chain: list[dict[str, Any]],
+    event_type: str,
+    payload: dict[str, Any],
+    keyring: Keyring,
+    *,
+    dual_sign: bool = True,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Append a hash-chained WORM evidence entry (dual-signed by default)."""
+    seq = len(chain) + 1
+    prev_hash = chain[-1]["entry_hash"] if chain else WORM_GENESIS_HASH
+    ts = format_iso8601(now or datetime.now(timezone.utc))
+    body = dict(payload)
+    if dual_sign:
+        body["signing_profile"] = SIGNING_PROFILE_DUAL
+    entry_hash = compute_worm_audit_hash(seq, ts, event_type, prev_hash, body)
+    msg = entry_hash.encode("ascii")
+    ed_kid, _, ed_sig = keyring.sign_bytes(msg)
+    entry: dict[str, Any] = {
+        "seq": seq,
+        "timestamp": ts,
+        "event_type": event_type,
+        "prev_hash": prev_hash,
+        "entry_hash": entry_hash,
+        "key_id": ed_kid,
+        "signature": base64.b64encode(ed_sig).decode("ascii"),
+        "payload": body,
+    }
+    if dual_sign:
+        pq_signed = keyring.sign_mldsa_bytes(msg, ed_kid)
+        if pq_signed is not None:
+            pq_kid, pq_sig = pq_signed
+            entry["signing_profile"] = SIGNING_PROFILE_DUAL
+            entry["mldsa_key_id"] = pq_kid
+            entry["mldsa_signature"] = base64.b64encode(pq_sig).decode("ascii")
+    chain.append(entry)
+    return entry
+
+
+def verify_worm_audit_chain(
+    chain: list[dict[str, Any]],
+    keyring: Keyring,
+    *,
+    require_dual: bool = False,
+) -> list[str]:
+    """Verify a WORM evidence chain across mixed legacy single-signed and dual-signed entries."""
+    prev = WORM_GENESIS_HASH
+    bases: list[str] = []
+    for entry in chain:
+        if entry.get("prev_hash") != prev:
+            raise SignatureVerificationError(f"WORM prev_hash mismatch at seq {entry.get('seq')}", SIGNATURE_BASIS_SINGLE_INVALID)
+        expected = compute_worm_audit_hash(
+            int(entry["seq"]),
+            str(entry["timestamp"]),
+            str(entry["event_type"]),
+            str(entry["prev_hash"]),
+            entry["payload"],
+        )
+        if expected != entry.get("entry_hash"):
+            raise SignatureVerificationError(f"WORM entry_hash mismatch at seq {entry.get('seq')}", SIGNATURE_BASIS_SINGLE_INVALID)
+        msg = expected.encode("ascii")
+        profile = str((entry.get("payload") or {}).get("signing_profile") or entry.get("signing_profile") or "")
+        if not profile:
+            meta, pub = keyring.load_public_key(entry["key_id"])
+            if meta["status"] == "revoked":
+                raise SignatureVerificationError("Revoked key in WORM entry", SIGNATURE_BASIS_SINGLE_INVALID)
+            try:
+                pub.verify(base64.b64decode(entry["signature"]), msg)
+            except Exception as exc:
+                raise SignatureVerificationError("Invalid Ed25519 signature in WORM entry", SIGNATURE_BASIS_SINGLE_INVALID) from exc
+            if require_dual:
+                raise SignatureVerificationError("REQUIRE_DUAL_POLICY rejects legacy WORM entry", SIGNATURE_BASIS_DUAL_REQUIRED)
+            bases.append(SIGNATURE_BASIS_SINGLE_VERIFIED)
+        elif profile == SIGNING_PROFILE_DUAL:
+            if not entry.get("key_id") or not entry.get("signature"):
+                raise SignatureVerificationError("Missing Ed25519 signature in dual WORM entry", SIGNATURE_BASIS_DUAL_MISSING_ED25519)
+            if not entry.get("mldsa_key_id") or not entry.get("mldsa_signature"):
+                raise SignatureVerificationError("Missing ML-DSA-65 signature in dual WORM entry", SIGNATURE_BASIS_DUAL_MISSING_MLDSA)
+            meta, pub = keyring.load_public_key(entry["key_id"])
+            if meta["status"] == "revoked":
+                raise SignatureVerificationError("Revoked key in dual WORM entry", SIGNATURE_BASIS_DUAL_INVALID_ED25519)
+            try:
+                pub.verify(base64.b64decode(entry["signature"]), msg)
+            except Exception as exc:
+                raise SignatureVerificationError("Invalid Ed25519 signature in dual WORM entry", SIGNATURE_BASIS_DUAL_INVALID_ED25519) from exc
+            pq_meta, pq_pub = keyring.load_mldsa_public_key(entry["mldsa_key_id"])
+            if pq_meta["status"] == "revoked" or not ML_DSA_65.verify(pq_pub, msg, base64.b64decode(entry["mldsa_signature"]), ctx=b""):
+                raise SignatureVerificationError("Invalid ML-DSA-65 signature in dual WORM entry", SIGNATURE_BASIS_DUAL_INVALID_MLDSA)
+            bases.append(SIGNATURE_BASIS_DUAL_VERIFIED)
+        else:
+            raise SignatureVerificationError(f"Unsupported signing_profile '{profile}'", SIGNATURE_BASIS_UNSUPPORTED_PROFILE)
+        prev = expected
+    return bases
 
 
 def build_attestation_statement(

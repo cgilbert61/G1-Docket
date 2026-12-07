@@ -29,6 +29,11 @@
             "minLength": 8,
             "description": "Key identifier (SHA-256 hex prefix or full digest of SPKI public key)."
           },
+          "alg": {
+            "type": "string",
+            "enum": ["Ed25519", "ECDSA_P256_SHA256", "ML-DSA-65"],
+            "description": "Optional explicit DSSE signature algorithm identifier (defaults to Ed25519 when omitted on legacy records)."
+          },
           "sig": {
             "type": "string",
             "minLength": 1,
@@ -60,7 +65,7 @@
                 "hint": { "type": "string" },
                 "algorithm": {
                   "type": "string",
-                  "enum": ["Ed25519", "ECDSA_P256_SHA256"]
+                  "enum": ["Ed25519", "ECDSA_P256_SHA256", "ML-DSA-65"]
                 },
                 "kmsUri": {
                   "type": "string",

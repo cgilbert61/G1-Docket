@@ -152,8 +152,19 @@ class SnapshotRollbackError(ValueError):
 class InMemorySnapshotStore:
     """Holds the latest verified DSSE snapshot in memory, enforcing monotonic sequence numbers and TTL fail-closed."""
 
-    def __init__(self, keyring: Keyring, state_path: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        keyring: Keyring,
+        state_path: str | Path | None = None,
+        require_dual: bool | None = None,
+    ) -> None:
         self.keyring = keyring
+        self.require_dual = (
+            bool(require_dual)
+            if require_dual is not None
+            else os.environ.get("POD_REQUIRE_DUAL", "").strip().lower() in ("1", "true", "yes")
+        )
+        self.last_signature_basis: str = ""
         self._snapshot_predicate: dict[str, Any] | None = None
         self._highest_sequence: int = 0
         self._highest_snapshot_id: str | None = None
@@ -202,14 +213,22 @@ class InMemorySnapshotStore:
             os.fsync(f.fileno())
         os.replace(tmp_path, self.state_path)
 
-    def load_from_envelope(self, envelope: dict[str, Any], now: datetime | None = None) -> dict[str, Any]:
-        """Verify DSSE signature and sequence number before atomically updating the in-memory snapshot."""
+    def load_from_envelope(
+        self,
+        envelope: dict[str, Any],
+        now: datetime | None = None,
+        require_dual: bool | None = None,
+    ) -> dict[str, Any]:
+        """Verify DSSE signature(s) and sequence number before atomically updating the in-memory snapshot."""
+        effective_require_dual = self.require_dual if require_dual is None else bool(require_dual)
         ver = self.keyring.verify_dsse(
             envelope=envelope,
             expected_predicate_type=SNAPSHOT_PREDICATE_TYPE,
             check_expiry=True,
             now=now,
+            require_dual=effective_require_dual,
         )
+        self.last_signature_basis = ver.signature_basis
         pred = ver.statement["predicate"]
         seq = int(pred["sequence_number"])
         snap_id = str(pred.get("snapshot_id", ""))
@@ -266,10 +285,21 @@ class PrevalidatorEnforcer:
         delegate_verify_key: bytes | str | None = None,
         oidc_issuer: str | None = None,
         oidc_audience: str | None = None,
+        require_dual: bool | None = None,
     ) -> None:
         if mode not in ("enforce", "observe"):
             raise ValueError("mode must be 'enforce' or 'observe'")
         self.snapshot_store = snapshot_store
+        self.require_dual = (
+            bool(require_dual)
+            if require_dual is not None
+            else (
+                getattr(snapshot_store, "require_dual", False)
+                or os.environ.get("POD_REQUIRE_DUAL", "").strip().lower() in ("1", "true", "yes")
+            )
+        )
+        if self.require_dual and hasattr(snapshot_store, "require_dual"):
+            snapshot_store.require_dual = True
         self.mode = mode
         self.route_egress_map = route_egress_map or {
             "local-model": "local_only",

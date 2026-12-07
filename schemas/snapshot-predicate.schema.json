@@ -19,6 +19,10 @@
       "type": "string",
       "const": "0.1.0"
     },
+    "signing_profile": {
+      "type": "string",
+      "description": "Optional cryptographic signing profile (e.g., 'dual:ed25519+ml-dsa-65'). Absent = legacy single-signed."
+    },
     "snapshot_id": {
       "type": "string",
       "pattern": "^pod-snap-[a-zA-Z0-9_-]{8,64}$",
