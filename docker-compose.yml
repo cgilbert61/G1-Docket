@@ -1,3 +1,5 @@
+name: g1-docket
+
 services:
   postgres:
     image: postgres:15-alpine
