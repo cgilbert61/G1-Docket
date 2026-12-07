@@ -14,6 +14,7 @@ RUN sed -i 's/^PASS_MAX_DAYS.*/PASS_MAX_DAYS   90/' /etc/login.defs && \
 
 RUN pip install --no-cache-dir \
     "cryptography>=41.0.0" \
+    "dilithium-py>=1.5.1,<2.0.0" \
     "jsonschema>=4.20.0" \
     "pydantic>=2.5.0" \
     "fastapi>=0.109.0" \
@@ -28,6 +29,7 @@ COPY pyproject.toml LICENSE ./
 COPY schemas ./schemas
 COPY registry ./registry
 COPY snapshot ./snapshot
+COPY governance ./governance
 COPY docket ./docket
 RUN pip install --no-cache-dir --no-deps -e .
 
