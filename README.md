@@ -100,65 +100,90 @@ AI gateways govern requests. Nothing attests the data those requests touch. **G1
 
 ---
 
-## Attestation Record Schema (32 Fields)
+## Attestation Record Schema (49 Fields Across 7 Groups)
 
-Every data asset evaluated and attested by G1 Docket produces a DSSE-signed in-toto v1 attestation record. The payload adheres to a comprehensive 32-field governance schema across 6 functional dimensions:
+Every data asset evaluated and attested by G1 Docket produces a DSSE-signed in-toto v1 attestation record conforming to [`schemas/attestation-predicate.schema.json`](schemas/attestation-predicate.schema.json) (`https://schemas.proofofdata.dev/attestation/v0.1`). The predicate comprises **49 fields** (**2 root metadata fields** + **47 fields across 7 required groups**, with **7 mandatory requirements** marked below):
 
-### 1. Object Identity & Storage (5 Fields)
-| Field | Description |
-| :--- | :--- |
-| `locator` | Canonical URI of the object (`file://...`, `s3://...`, `postgresql://...`). |
-| `file_name` | Display filename (e.g., `07_purview_labeled_board_strategy.docx`). |
-| `file_path` | Full local host or cloud storage relative path. |
-| `mime_type` | Detected file content format (e.g., `application/vnd.openxmlformats...`). |
-| `file_size_bytes` | Physical file size in bytes. |
+### Root Metadata (2 Fields)
+| Field | Required | Description |
+| :--- | :---: | :--- |
+| `schema_version` | Optional | Semantic version of the POD attestation predicate schema (`const: "0.1.0"`). |
+| `signing_profile` | Optional | Cryptographic signing profile (e.g., `dual:ed25519+ml-dsa-65`; absent = legacy single-signed). |
 
-### 2. Cryptographic Integrity & Provenance (5 Fields)
-| Field | Description |
-| :--- | :--- |
-| `content_sha256` | Cryptographic SHA-256 digest of the raw content payload. |
-| `attestation_id` | Unique UUID of the signed in-toto v1 attestation record. |
-| `issued_at` | UTC ISO-8601 timestamp of record issuance. |
-| `expires_at` | Expiry timestamp based on tier policy (`30d`, `90d`, `180d`, or `365d`). |
-| `signature_key_id` | Key ID of the active Ed25519/ECDSA operator key that signed the DSSE envelope. |
+### 1. `identity` — Object Identity & Storage (5 Fields)
+| Field | Required | Description |
+| :--- | :---: | :--- |
+| `identity.locator` | **Yes (1/7)** | Canonical URI locating the data object (`file://...`, `s3://...`, `postgres://...`). |
+| `identity.record_id` | Optional | Unique identifier for this attestation record (`^pod-rec-[a-zA-Z0-9_-]{8,64}$`). |
+| `identity.object_type` | Optional | Structural category (`file`, `document`, `spreadsheet`, `database_table`, `database_view`, `warehouse_table`, `object_store_prefix`, `vector_collection`). |
+| `identity.display_name` | Optional | Human-readable name of the object. |
+| `identity.environment` | Optional | Deployment environment (`production`, `staging`, `development`, `sandbox`, `synthetic`; default `production`). |
 
-### 3. Classification & AI Gateway Policy (6 Fields)
-| Field | Description |
-| :--- | :--- |
-| `tier` | Classification tier (`Public`, `Internal`, `Confidential`, `Restricted`). |
-| `ai_eligibility` | Prevalidator policy action (`allow`, `strip`, `deny`). |
-| `minimum_clearance` | Lowest caller clearance key required to access the data. |
-| `egress_class` | Network egress boundary allowed (`local_only`, `private_cloud`, `public_api`). |
-| `classification_confidence` | Probabilistic confidence score from Presidio / ML classification (`0.0`–`1.0`). |
-| `classification_method` | Classification mechanism (`purview_label`, `presidio_dlp`, `regex_heuristic`, `manual_human_review`). |
+### 2. `ownership` — Accountable Ownership & Governance (4 Fields)
+| Field | Required | Description |
+| :--- | :---: | :--- |
+| `ownership.owner` | **Yes (2/7)** | Accountable owner identifier (principal URI, email, or team identifier). |
+| `ownership.steward` | Optional | Data steward responsible for day-to-day classification review. |
+| `ownership.org_unit` | Optional | Organizational unit or department owning the asset. |
+| `ownership.jurisdiction` | Optional | Regulatory or geographic residency jurisdiction (e.g., `US`, `EU`, `GLOBAL`). |
 
-### 4. DLP, Purview & Sensitivity Findings (6 Fields)
-| Field | Description |
-| :--- | :--- |
-| `sensitive_entity_types` | Array of detected sensitive data types (`PII`, `PHI`, `PCI`, `API_KEY`, etc.). |
-| `sensitive_entity_counts` | Map of entity frequencies (records sensitive types and counts only—never raw values). |
-| `total_sensitive_matches` | Aggregate count of sensitive findings in the object. |
-| `purview_sensitivity_label_name` | Microsoft Purview / MIP label extracted from document XML metadata. |
-| `purview_sensitivity_label_id` | Unique GUID of the Microsoft Information Protection label. |
-| `purview_watermark_present` | Boolean indicating whether an enterprise protection watermark or visual marking exists. |
+### 3. `provenance` — Discovery Origin & OpenLineage (5 Fields)
+| Field | Required | Description |
+| :--- | :---: | :--- |
+| `provenance.attested_by` | **Yes (3/7)** | Identifier of the attestation engine instance that produced the verdict. |
+| `provenance.source_system` | Optional | Discovery mechanism or catalog source (e.g., `openmetadata`, `tika-fileshare-crawler`). |
+| `provenance.scanner_version` | Optional | Version string of the discovery and classification pipeline. |
+| `provenance.discovered_at` | Optional | ISO-8601 UTC timestamp when the object was scanned. |
+| `provenance.derived_from` | Optional | Array of upstream object links recorded via OpenLineage (`{locator, record_id, lineage_run_id}`). |
 
-### 5. Ownership, Stewardship & Lineage (5 Fields)
-| Field | Description |
-| :--- | :--- |
-| `owner_id` | Accountable business owner or email (`security@company.org`). |
-| `owner_department` | Department or cost center responsible for the data asset. |
-| `data_custodian` | Technical administrator / system owning storage. |
-| `upstream_lineage_sources` | Origin sources or ingestion pipeline IDs (OpenLineage / OpenMetadata). |
-| `downstream_consumers` | Known AI models, applications, or pipelines consuming the asset. |
+### 4. `integrity` — Cryptographic Fingerprints & Merkle Chunking (12 Fields)
+| Field | Required | Description |
+| :--- | :---: | :--- |
+| `integrity.content_sha256` | **Yes (4/7)** | Lowercase hex SHA-256 fingerprint of object content (must match in-toto subject digest). |
+| `integrity.schema_sha256` | Optional | Lowercase hex SHA-256 digest of canonical DDL/column schema for structured tables. |
+| `integrity.size_bytes` | Optional | Byte size of the file or table sample at attestation time. |
+| `integrity.row_count` | Optional | Row count at attestation time for structured tables or spreadsheets. |
+| `integrity.fingerprint_method` | Optional | Deterministic digest method (`raw_bytes_sha256`, `table_schema_and_canonical_rows_sha256`, `table_schema_and_sample_sha256`). |
+| `integrity.extracted_text_sha256` | Optional | Lowercase hex SHA-256 digest of the canonical normalized extracted text. |
+| `integrity.chunk_hashes` | Optional | Ordered list of lowercase hex SHA-256 digests of normalized paragraphs, rows, and chunks. |
+| `integrity.chunk_tree_root` | Optional | RFC 6962 canonical Merkle Chunk Tree root hash. |
+| `integrity.chunk_tree` | Optional | Optional Merkle Chunk Tree metadata object. |
+| `integrity.extraction_quality` | Optional | Document extraction quality signal (`COMPLETE`, `PARTIAL`, `UNREADABLE`, `UNSUPPORTED`, `DAMAGED`). |
+| `integrity.extracted_char_count` | Optional | Character count of extracted canonical text. |
+| `integrity.parse_error` | Optional | Parse error or extraction warning if extraction was degraded. |
 
-### 6. Lifecycle State Machine & Review (5 Fields)
-| Field | Description |
-| :--- | :--- |
-| `status` | Lifecycle state (`active`, `pending_review`, `expired`, `revoked`). |
-| `last_scanned_at` | Timestamp of the most recent crawl/re-evaluation. |
-| `last_verified_at` | Timestamp when cryptographic hash matching was last confirmed. |
-| `review_queue_id` | Foreign key to the human-review governance queue if flagged for low confidence or Restricted findings. |
-| `governance_approvals` | Dual-approval audit log recording approver IDs and rationales (required for declassifications). |
+### 5. `classification` — Sensitivity Tier & Entity Findings (7 Fields)
+| Field | Required | Description |
+| :--- | :---: | :--- |
+| `classification.tier` | **Yes (5/7)** | Authoritative sensitivity tier (`Public`, `Internal`, `Confidential`, `Restricted`). |
+| `classification.confidence` | Optional | Aggregate classification confidence score in `[0.0, 1.0]`. |
+| `classification.sensitive_categories` | Optional | Array of detected entity types and counts — never raw values (`{category, count, max_confidence, column_or_field}`). |
+| `classification.classifier_engine` | Optional | Classifier combination used (e.g., `presidio+openmetadata`, `tika+presidio`). |
+| `classification.extraction_quality` | Optional | Extraction quality signal evaluated by the classification stage (`COMPLETE`, `PARTIAL`, `UNREADABLE`, `UNSUPPORTED`, `DAMAGED`). |
+| `classification.extracted_char_count` | Optional | Character count of extracted text passed to the classifier. |
+| `classification.parse_error` | Optional | Extraction parse error if extraction was degraded. |
+
+### 6. `handling` — Enforcement Policy & AI Gateway Controls (6 Fields)
+| Field | Required | Description |
+| :--- | :---: | :--- |
+| `handling.policy.ai_eligibility` | **Yes (6/7)** | Prevalidator policy action (`allow`, `strip`, `mask`, `deny`). |
+| `handling.policy.minimum_clearance` | **Yes (6/7)** | Minimum caller clearance required (`Public`, `Internal`, `Confidential`, `Restricted`). |
+| `handling.policy.egress_class` | **Yes (6/7)** | Maximum allowed AI egress class (`local_only`, `private_cloud`, `public_api`). |
+| `handling.allow_rag_indexing` | Optional | Whether downstream vector stores may embed and index this object (default `false`). |
+| `handling.allow_model_training` | Optional | Whether this object may be used for fine-tuning or training (default `false`). |
+| `handling.redaction_categories` | Optional | Entity categories that must be redacted if fallback content inspection runs. |
+
+### 7. `lifecycle` — Validity Window, State Machine & Dual Approvals (8 Fields)
+| Field | Required | Description |
+| :--- | :---: | :--- |
+| `lifecycle.expires_at` | **Yes (7/7)** | ISO-8601 UTC expiry timestamp bounded by tier TTL (`Restricted <= 30d`, `Confidential <= 90d`, `Internal <= 180d`, `Public <= 365d`). |
+| `lifecycle.status` | Optional | Lifecycle state (`issued`, `renewed`, `tier_raised`, `tier_lowered`, `expired`, `revoked`). |
+| `lifecycle.issued_at` | Optional | ISO-8601 UTC timestamp when this record version was issued. |
+| `lifecycle.ttl_days` | Optional | Configured time-to-live in days (`1`–`365`). |
+| `lifecycle.previous_record_id` | Optional | ID of the prior record superseded by renewal or tier change. |
+| `lifecycle.revoked_at` | Optional | ISO-8601 UTC timestamp if revoked. |
+| `lifecycle.revocation_reason` | Optional | Reason code or note if revoked. |
+| `lifecycle.tier_lower_approvals` | Optional | Dual-approval audit records required whenever a record's tier is lowered (`{approver_id, approver_principal_id, approved_at, rationale, document_id, document_version, requested_change_digest, binding_signature}`). |
 
 ---
 
