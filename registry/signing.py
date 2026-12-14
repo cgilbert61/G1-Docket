@@ -1639,9 +1639,6 @@ def build_attestation_statement(
             "confidence": round(float(confidence), 4),
             "sensitive_categories": cats,
             "classifier_engine": classifier_engine,
-            "extraction_quality": (extraction_quality or "COMPLETE").upper(),
-            "extracted_char_count": extracted_char_count,
-            "parse_error": parse_error,
         },
         "handling": {
             "policy": effective_policy,

@@ -100,9 +100,9 @@ AI gateways govern requests. Nothing attests the data those requests touch. **G1
 
 ---
 
-## Attestation Record Schema (49 Fields Across 7 Groups)
+## Attestation Record Schema (46 Canonical Fields Across 7 Groups)
 
-Every data asset evaluated and attested by G1 Docket produces a DSSE-signed in-toto v1 attestation record conforming to [`schemas/attestation-predicate.schema.json`](schemas/attestation-predicate.schema.json) (`https://schemas.proofofdata.dev/attestation/v0.1`). The predicate comprises **49 fields** (**2 root metadata fields** + **47 fields across 7 required groups**, with **7 mandatory requirements** marked below):
+Every data asset evaluated and attested by G1 Docket produces a DSSE-signed in-toto v1 attestation record conforming to [`schemas/attestation-predicate.schema.json`](schemas/attestation-predicate.schema.json) (`https://schemas.proofofdata.dev/attestation/v0.1`). The predicate comprises **46 canonical fields** (**2 root metadata fields** + **44 fields across 7 required groups**, with **7 mandatory requirements** marked below):
 
 ### Root Metadata (2 Fields)
 | Field | Required | Description |
@@ -152,16 +152,15 @@ Every data asset evaluated and attested by G1 Docket produces a DSSE-signed in-t
 | `integrity.extracted_char_count` | Optional | Character count of extracted canonical text. |
 | `integrity.parse_error` | Optional | Parse error or extraction warning if extraction was degraded. |
 
-### 5. `classification` — Sensitivity Tier & Entity Findings (7 Fields)
+### 5. `classification` — Sensitivity Tier & Entity Findings (4 Fields)
 | Field | Required | Description |
 | :--- | :---: | :--- |
 | `classification.tier` | **Yes (5/7)** | Authoritative sensitivity tier (`Public`, `Internal`, `Confidential`, `Restricted`). |
 | `classification.confidence` | Optional | Aggregate classification confidence score in `[0.0, 1.0]`. |
 | `classification.sensitive_categories` | Optional | Array of detected entity types and counts — never raw values (`{category, count, max_confidence, column_or_field}`). |
 | `classification.classifier_engine` | Optional | Classifier combination used (e.g., `presidio+openmetadata`, `tika+presidio`). |
-| `classification.extraction_quality` | Optional | Extraction quality signal evaluated by the classification stage (`COMPLETE`, `PARTIAL`, `UNREADABLE`, `UNSUPPORTED`, `DAMAGED`). |
-| `classification.extracted_char_count` | Optional | Character count of extracted text passed to the classifier. |
-| `classification.parse_error` | Optional | Extraction parse error if extraction was degraded. |
+
+> *v0.1 Backward Compatibility:* `extraction_quality`, `extracted_char_count`, and `parse_error` are emitted solely under `integrity`, and remain marked `"deprecated": true` under `classification` in the v0.1 JSON Schema so previously signed historical records continue to validate.
 
 ### 6. `handling` — Enforcement Policy & AI Gateway Controls (6 Fields)
 | Field | Required | Description |

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://schemas.proofofdata.dev/attestation/v0.1",
   "title": "POD Attestation Predicate Schema v0.1",
-  "description": "Predicate schema for POD (Proof Of Data) in-toto v1 Statements wrapped in a DSSE envelope. Comprises 49 fields (2 root metadata fields + 47 fields across 7 required groups: identity, ownership, provenance, integrity, classification, handling, lifecycle) with 7 mandatory requirements.",
+  "description": "Predicate schema for POD (Proof Of Data) in-toto v1 Statements wrapped in a DSSE envelope. Comprises 46 canonical fields (2 root metadata fields + 44 fields across 7 required groups: identity, ownership, provenance, integrity, classification, handling, lifecycle) with 7 mandatory requirements; 3 deprecated extraction aliases are retained under classification for v0.1 backward compatibility.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -272,16 +272,19 @@
           "type": "string",
           "enum": ["COMPLETE", "PARTIAL", "UNREADABLE", "UNSUPPORTED", "DAMAGED"],
           "default": "COMPLETE",
-          "description": "Explicit extraction-quality signal evaluated by the classification stage."
+          "deprecated": true,
+          "description": "Deprecated v0.1 alias — canonical field is integrity.extraction_quality."
         },
         "extracted_char_count": {
           "type": ["integer", "null"],
           "minimum": 0,
-          "description": "Character count of extracted text passed to the classifier."
+          "deprecated": true,
+          "description": "Deprecated v0.1 alias — canonical field is integrity.extracted_char_count."
         },
         "parse_error": {
           "type": ["string", "null"],
-          "description": "Extraction parse error if extraction was degraded."
+          "deprecated": true,
+          "description": "Deprecated v0.1 alias — canonical field is integrity.parse_error."
         }
       }
     },
